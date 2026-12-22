@@ -50,6 +50,8 @@ wait_for() { # 说明 秒数 状态里要出现的内容
 (cd "$SITE" && exec "$PY" -m http.server 18999 --bind 127.0.0.1) >"$W/http.log" 2>&1 &
 HTTP=$!
 trap 'kill $HTTP 2>/dev/null || true' EXIT
+echo '{}' > "$SITE/current.json"
+curl -fsS --retry 30 --retry-delay 2 --retry-all-errors --connect-timeout 3 -o /dev/null "${LIFE_TEST_UPDATE_URL}current.json" # Mac 上 Python 起得慢
 
 $S "$W/7.0.1/lemon-life-monitoring$X" install-service
 sleep 4
