@@ -1,0 +1,25 @@
+[package]
+name = "lemon-life-monitoring"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "极小的服务健康检查程序：交互菜单 + Web 端 + 邮件通知"
+publish = false
+
+[dependencies]
+ring = "0.17"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+webpki-roots = "1"
+
+[build-dependencies]
+flate2 = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

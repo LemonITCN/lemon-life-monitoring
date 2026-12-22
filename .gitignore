@@ -1,0 +1,10 @@
+/target/
+/dist/
+.DS_Store
+# 签名私钥绝不进仓库
+*.p12
+*.pfx
+*.key
+*.pass
+# 本机测试数据
+/.devdata/

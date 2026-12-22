@@ -1,0 +1,191 @@
+name: 构建与发布
+
+# 推送到 main 且全部通过后，自动发布 Release「v<主版本>.<构建序号>」。拉取请求只构建、不签名不发布。
+# 签名：Mac 与 Windows 用同一张 20 年自签代码签名证书（signing/），私钥在 Secrets：CODESIGN_P12、CODESIGN_PASSWORD。
+#   发布时缺证书或指纹不符就直接失败，绝不发出换了签名的包。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LIFE_BUILD_VERSION: 0.1.${{ github.run_number }}
+  SIGN: ${{ github.event_name != 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - run: cargo test --locked
+      - run: cargo clippy --locked -- -D warnings
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { target: i686-unknown-linux-musl, name: linux-x86 }
+          - { target: aarch64-unknown-linux-musl, name: linux-arm64, qemu: aarch64 }
+          - { target: armv7-unknown-linux-musleabihf, name: linux-armv7, qemu: arm }
+          - { target: arm-unknown-linux-musleabihf, name: linux-armv6, qemu: arm }
+          - { target: riscv64gc-unknown-linux-musl, name: linux-riscv64, qemu: riscv64 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: 准备工具
+        run: |
+          rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q cargo-zigbuild ziglang
+          echo "$RUNNER_TEMP/v/bin" >> "$GITHUB_PATH"
+          [ -z "${{ matrix.qemu }}" ] || { sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null; }
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: 检查与打包
+        run: |
+          B=target/${{ matrix.target }}/release/lemon-life-monitoring
+          file "$B"; file "$B" | grep -Eq 'static(ally|-pie) linked'
+          RUN=""; [ -z "${{ matrix.qemu }}" ] || RUN="qemu-${{ matrix.qemu }}"
+          [ "$($RUN "$B" version)" = "$LIFE_BUILD_VERSION" ]
+          # 真跑起来：开库、占锁、调度
+          LEMON_LIFE_DATA="$RUNNER_TEMP/d" timeout 5 $RUN "$B" serve 2>&1 | tee "$RUNNER_TEMP/log" || true
+          grep -q 已启动 "$RUNNER_TEMP/log"
+          mkdir dist && tar -C "$(dirname "$B")" -czf "dist/lemon-life-monitoring-$LIFE_BUILD_VERSION-${{ matrix.name }}.tar.gz" lemon-life-monitoring
+      - name: 实装检查
+        if: matrix.name == 'linux-x86_64'
+        run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.name }}", path: dist/ }
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, name: macos-arm64 }
+          - { target: x86_64-apple-darwin, name: macos-x86_64 }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: 签名
+        if: env.SIGN == 'true'
+        env:
+          P12: ${{ secrets.CODESIGN_P12 }}
+          PASS: ${{ secrets.CODESIGN_PASSWORD }}
+        run: |
+          [ -n "$P12" ] || { echo "::error::缺少签名证书 CODESIGN_P12"; exit 1; }
+          B=target/${{ matrix.target }}/release/lemon-life-monitoring
+          SHA="$(cat signing/cert-sha1.txt)"
+          KC="$RUNNER_TEMP/sign.keychain-db"; KP="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/c.p12"
+          security create-keychain -p "$KP" "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          security import "$RUNNER_TEMP/c.p12" -P "$PASS" -A -t cert -f pkcs12 -k "$KC"
+          rm -f "$RUNNER_TEMP/c.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KP" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          codesign --force --sign "$SHA" --identifier cn.lemonit.life-monitoring --options runtime --timestamp=none "$B"
+          codesign --verify --strict "$B"
+          # 从成品里取出证书核对指纹
+          (cd "$RUNNER_TEMP" && codesign -d --extract-certificates "$GITHUB_WORKSPACE/$B")
+          GOT="$(openssl x509 -inform DER -in "$RUNNER_TEMP/codesign0" -noout -fingerprint -sha1 | sed 's/.*=//;s/://g')"
+          [ "$GOT" = "$SHA" ] || { echo "::error::签名证书指纹不符：$GOT"; exit 1; }
+      - name: 检查与打包
+        run: |
+          B=target/${{ matrix.target }}/release/lemon-life-monitoring
+          [ "$(uname -m)" != arm64 ] || [ "${{ matrix.name }}" != macos-arm64 ] || [ "$("$B" version)" = "$LIFE_BUILD_VERSION" ]
+          mkdir dist && COPYFILE_DISABLE=1 tar -C "$(dirname "$B")" -czf "dist/lemon-life-monitoring-$LIFE_BUILD_VERSION-${{ matrix.name }}.tar.gz" lemon-life-monitoring
+      - name: 实装检查
+        if: matrix.name == 'macos-arm64'
+        run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.name }}", path: dist/ }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+          - { target: i686-pc-windows-msvc, name: windows-x86 }
+          - { target: aarch64-pc-windows-msvc, name: windows-arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: 签名
+        if: env.SIGN == 'true'
+        shell: pwsh
+        env:
+          P12: ${{ secrets.CODESIGN_P12 }}
+          PASS: ${{ secrets.CODESIGN_PASSWORD }}
+        run: |
+          if (-not $env:P12) { Write-Output '::error::缺少签名证书 CODESIGN_P12'; exit 1 }
+          $exe = 'target/${{ matrix.target }}/release/lemon-life-monitoring.exe'
+          $pfx = Join-Path $env:RUNNER_TEMP 'c.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:P12))
+          $tool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName | Select-Object -Last 1
+          & $tool.FullName sign /f $pfx /p $env:PASS /fd SHA256 /d LemonLifeMonitoring $exe
+          $code = $LASTEXITCODE
+          Remove-Item $pfx
+          if ($code) { exit $code }
+          $got = (Get-AuthenticodeSignature $exe).SignerCertificate.Thumbprint
+          $want = (Get-Content signing/cert-sha1.txt).Trim()
+          if ($got -ne $want) { Write-Output "::error::签名证书指纹不符：$got"; exit 1 }
+      - name: 检查与打包
+        run: |
+          B=target/${{ matrix.target }}/release/lemon-life-monitoring.exe
+          [ "${{ matrix.name }}" = windows-arm64 ] || [ "$("$B" version | tr -d '\r')" = "$LIFE_BUILD_VERSION" ]
+          mkdir dist && cd "$(dirname "$B")" && 7z a -bso0 "$GITHUB_WORKSPACE/dist/lemon-life-monitoring-$LIFE_BUILD_VERSION-${{ matrix.name }}.zip" lemon-life-monitoring.exe
+      - name: 实装检查
+        if: matrix.name == 'windows-x86_64'
+        run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring.exe
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.name }}", path: dist/ }
+
+  release:
+    needs: [test, linux, macos, windows]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v8
+        with: { path: out, merge-multiple: true }
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(ls out | wc -l)" = 11 ] || { ls out; echo "::error::安装包数量不对"; exit 1; }
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          PREV="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+          {
+            echo "### 更新内容"; echo
+            git log --no-merges --format='- %s' ${PREV:+"$PREV"..}"$GITHUB_SHA" | head -50
+            echo; echo "### 大小"; echo; echo "| 文件 | 大小 |"; echo "|---|---|"
+            (cd out && for f in *.tar.gz *.zip; do echo "| $f | $(( $(stat -c %s "$f") / 1024 )) KB |"; done)
+          } > notes.md
+          gh release create "v$LIFE_BUILD_VERSION" out/* --target "$GITHUB_SHA" --title "LemonLifeMonitoring $LIFE_BUILD_VERSION" --notes-file notes.md --latest
