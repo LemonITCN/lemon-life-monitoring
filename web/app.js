@@ -95,12 +95,14 @@ const route = () => location.hash.slice(2).split('/');
 async function refresh() {
   clearTimeout(timer);
   try {
+    const old = state?.version;
     state = await call('state');
+    if (old && old !== state.version) return location.reload(); // 程序更新了，换上新页面
     const key = JSON.stringify({ ...state, now: 0 });
     if (key !== seen) { seen = key; live(); }
   } catch (e) {
     if ($('.login')) return;
-    toast(e.message, true);
+    if (!state?.update.busy) toast(e.message, true); // 更新时重启会断开几秒
   }
   timer = setTimeout(() => (document.hidden ? (timer = 0) : refresh()), 4000);
 }
@@ -109,6 +111,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && !t
 /** 数据变了：正在填表的页面不重画 */
 function live() {
   const [p] = route();
+  if (p === 'settings') drawVersion();
   if (p === 'mail' || p === 'settings') return drawNav();
   draw();
 }
@@ -390,7 +393,31 @@ function settingsPage() {
   return [h('div.top', null, h('h1', null, '设置')), h('div.card', null,
     h('div.set', null, '历史保留时长', h('div.sp'), sel),
     h('div.set', null, '历史占用空间', h('div.sp'), h('span.num', null, size(state.dbSize))),
-    h('div.set', null, '版本', h('div.sp'), h('span.num', null, state.version)))];
+    h('div', { id: 'ver' }, versionRows())))];
+}
+function drawVersion() { $('#ver')?.replaceChildren(...versionRows()); }
+function versionRows() {
+  const u = state.update;
+  const run = (method) => async function () {
+    this.disabled = true;
+    try {
+      await call(method);
+      let n = 0;
+      do { await new Promise((r) => setTimeout(r, 800)); await refresh(); } while (state?.update.busy && ++n < 900);
+      if (state && !state.update.error && !state.update.latest) toast('已是最新版本');
+    } catch (e) { toast(e.message, true); }
+    drawVersion();
+  };
+  return [
+    state.canUpdate && h('div.set', null, '自动更新', h('div.sp'), h('button.switch', { type: 'button', role: 'switch', 'aria-checked': String(state.autoUpdate), 'aria-label': '自动更新', async onclick() {
+      await busy(this, () => call('settings.update', { auto: !state.autoUpdate })).catch((e) => toast(e.message, true)); refresh();
+    } })),
+    h('div.set', null, '版本', h('div.sp'), h('span.num', null, state.version),
+      u.busy ? h('button.btn.sm', { disabled: true }, u.latest && state.canUpdate ? '正在更新' : '正在检查')
+        : u.latest && state.canUpdate ? h('button.btn.sm.main', { onclick: run('update.install') }, '更新到 ' + u.latest)
+          : h('button.btn.sm', { onclick: run('update.check') }, u.latest ? '有新版本 ' + u.latest : '检查更新')),
+    u.error && h('div.notice', null, icon('alert'), h('span', null, '更新没有成功：' + u.error)),
+  ].filter(Boolean);
 }
 
 /* ---------- 登录 ---------- */

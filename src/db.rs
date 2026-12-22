@@ -74,6 +74,10 @@ impl Db {
         self.get("retention").unwrap_or(180)
     }
 
+    pub fn auto_update(&self) -> bool {
+        self.get("auto_update").unwrap_or(true)
+    }
+
     pub fn local_time(&self, t: i64) -> String {
         self.0.query_row("SELECT strftime('%Y-%m-%d %H:%M:%S', ?1/1000, 'unixepoch', 'localtime')", [t], |r| r.get(0)).unwrap_or_default()
     }

@@ -9,7 +9,9 @@
 
 ## 安装
 
-在 [Releases](https://github.com/LemonITCN/lemon-life-monitoring/releases/latest) 下载对应系统的包，解压后运行。
+官网：<https://product.lemonit.cn/lemon-life-monitoring/>
+
+在官网或 [Releases](https://github.com/LemonITCN/lemon-life-monitoring/releases/latest) 下载对应系统的包，解压后运行。
 
 **Linux / macOS**
 
@@ -27,7 +29,9 @@ xattr -d com.apple.quarantine lemon-life-monitoring
 
 在菜单里选「装成开机自启的服务」，再选「开启 Web 端」并设登录密码，然后用浏览器打开显示的地址（默认端口 17340），添加监控项、配置邮件。关闭 Web 端会清掉密码，再开启时重新设；检查不受影响。
 
-装服务时程序会复制到 `/usr/local/bin`（Windows 是 `Program Files\LemonLifeMonitoring`）。更新时下载新版，运行菜单选「把服务换成这个版本」。
+装服务时程序会复制到 `/usr/local/bin`（Windows 是 `Program Files\LemonLifeMonitoring`）。
+
+装成服务后会自动更新：每小时同时查官网与 GitHub，有新版本就下载、验签、换上并重启，配置、历史和登录都保留。新版本起不来会自动换回旧的。Web 端「设置」里可以关掉自动更新或手动更新，菜单里也有「检查更新」。没装服务时不会自动更新。
 
 Web 端是 HTTP，适合局域网。要放到公网，请在前面加一层 HTTPS 反向代理。
 
@@ -61,4 +65,4 @@ lemon-life-monitoring version            版本号
 cargo test && cargo build --release
 ```
 
-推送到 `main` 会自动构建全部平台并发布新版本。签名见 [signing/README.md](signing/README.md)。
+推送到 `main` 会自动构建全部平台并发布新版本，已装的服务随后会自动更新到它。签名见 [signing/README.md](signing/README.md)。

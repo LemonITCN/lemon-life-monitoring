@@ -3,6 +3,7 @@ name: 构建与发布
 # 推送到 main 且全部通过后，自动发布 Release「v<主版本>.<构建序号>」。拉取请求只构建、不签名不发布。
 # 签名：Mac 与 Windows 用同一张 20 年自签代码签名证书（signing/），私钥在 Secrets：CODESIGN_P12、CODESIGN_PASSWORD。
 #   发布时缺证书或指纹不符就直接失败，绝不发出换了签名的包。
+# 自动更新：SHA256SUMS.txt 用 Ed25519 签名（私钥 UPDATE_SIGNING_KEY，公钥 signing/update-key.pub 编在程序里），程序只认验签通过的版本。
 
 on:
   push:
@@ -70,6 +71,9 @@ jobs:
       - name: 实装检查
         if: matrix.name == 'linux-x86_64'
         run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring
+      - name: 自动更新检查
+        if: matrix.name == 'linux-x86_64'
+        run: scripts/update-check.sh
       - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.name }}", path: dist/ }
 
@@ -117,6 +121,8 @@ jobs:
           done
       - name: 实装检查
         run: scripts/smoke.sh target/x86_64-apple-darwin/release/lemon-life-monitoring
+      - name: 自动更新检查
+        run: scripts/update-check.sh
       - uses: actions/upload-artifact@v7
         with: { name: macos, path: dist/ }
 
@@ -161,6 +167,9 @@ jobs:
       - name: 实装检查
         if: matrix.name == 'windows-x86_64'
         run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring.exe
+      - name: 自动更新检查
+        if: matrix.name == 'windows-x86_64'
+        run: scripts/update-check.sh
       - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.name }}", path: dist/ }
 
@@ -179,14 +188,23 @@ jobs:
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
+          UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           [ "$(ls out | wc -l)" = 11 ] || { ls out; echo "::error::安装包数量不对"; exit 1; }
           (cd out && sha256sum * > SHA256SUMS.txt)
+          [ -n "$UPDATE_KEY" ] || { echo "::error::缺少更新签名私钥 UPDATE_SIGNING_KEY"; exit 1; }
+          (umask 077; echo "$UPDATE_KEY" > "$RUNNER_TEMP/k.pem")
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in out/SHA256SUMS.txt -out "$RUNNER_TEMP/sig"
+          rm -f "$RUNNER_TEMP/k.pem"
+          # 用编在程序里的公钥验一遍，私钥换错了就不发
+          { printf '302a300506032b6570032100' | xxd -r -p; base64 -d signing/update-key.pub; } > "$RUNNER_TEMP/pub.der"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/pub.der" -rawin -in out/SHA256SUMS.txt -sigfile "$RUNNER_TEMP/sig"
+          base64 -w0 "$RUNNER_TEMP/sig" > out/SHA256SUMS.txt.sig
           PREV="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
           {
-            echo "### 更新内容"; echo
+            echo "## 更新内容"; echo
             git log --no-merges --format='- %s' ${PREV:+"$PREV"..}"$GITHUB_SHA" | head -50
-            echo; echo "### 大小"; echo; echo "| 文件 | 大小 |"; echo "|---|---|"
+            echo; echo "## 大小"; echo; echo "| 文件 | 大小 |"; echo "|---|---|"
             (cd out && for f in *.tar.gz *.zip; do echo "| $f | $(( $(stat -c %s "$f") / 1024 )) KB |"; done)
           } > notes.md
           gh release create "v$LIFE_BUILD_VERSION" out/* --target "$GITHUB_SHA" --title "LemonLifeMonitoring $LIFE_BUILD_VERSION" --notes-file notes.md --latest

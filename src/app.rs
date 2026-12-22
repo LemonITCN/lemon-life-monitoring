@@ -1,16 +1,17 @@
 //! 后台服务：调度检查、判定故障、发邮件、清理历史、按设置开关 Web 端。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::params;
+use serde::Serialize;
 
 use crate::db::{Db, e};
 use crate::model::{Monitor, Request};
 use crate::util::{Res, VERSION, log, now_ms, random_index, spawn};
-use crate::{mail, net, web};
+use crate::{mail, net, service, update, web};
 
 /// 同时进行的检查数上限，压住内存峰值
 const MAX_RUNNING: usize = 8;
@@ -56,6 +57,20 @@ pub struct App {
     wake: Condvar,
     mailing: AtomicBool,
     pub purge: AtomicBool,
+    dir: PathBuf,
+    /// 是系统服务管理的那份程序，能自己更新
+    managed: bool,
+    updating: AtomicBool,
+    pub update: Mutex<Update>,
+}
+
+/// 最近一次查到的情况
+#[derive(Default, Clone, Serialize)]
+pub struct Update {
+    /// 比自己新的版本
+    pub latest: Option<String>,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// 一次检查：状态码（0 表示没拿到）、失败原因、耗时
@@ -89,7 +104,7 @@ impl App {
         self.runs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn load(db: Db) -> Res<App> {
+    fn load(db: Db, dir: &Path, managed: bool) -> Res<App> {
         let mut runs: Vec<Run> = db.monitors()?.into_iter().map(Run::new).collect();
         // 重启前没恢复的故障接着盯，不重复发失败邮件，恢复时照常发恢复邮件
         for r in &mut runs {
@@ -100,7 +115,7 @@ impl App {
                 (r.incident, r.pinned, r.first_fail, r.fails) = (Some(id), Some(req), start, r.conf.threshold);
             }
         }
-        Ok(App { db: Mutex::new(db), runs: Mutex::new(runs), wake: Condvar::new(), mailing: AtomicBool::new(false), purge: AtomicBool::new(true) })
+        Ok(App { db: Mutex::new(db), runs: Mutex::new(runs), wake: Condvar::new(), mailing: AtomicBool::new(false), purge: AtomicBool::new(true), dir: dir.into(), managed, updating: AtomicBool::new(false), update: Mutex::default() })
     }
 
     /// 调度循环，不返回
@@ -283,12 +298,83 @@ impl App {
         let _ = self.db().0.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
+    pub fn update_state(&self) -> Update {
+        self.update.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn managed(&self) -> bool {
+        self.managed
+    }
+
+    /// 查新版本；install 为真时有就装上并重启。同一时间只做一次，返回是否开始了
+    pub fn check_update(self: &Arc<Self>, manual: bool, install: bool) -> bool {
+        if self.updating.swap(true, Relaxed) {
+            return false;
+        }
+        let set = |app: &App, f: &dyn Fn(&mut Update)| f(&mut app.update.lock().unwrap_or_else(|p| p.into_inner()));
+        set(self, &|u| (u.busy, u.error) = (true, None));
+        let app = self.clone();
+        let ok = spawn("update", move || {
+            let r = app.do_update(manual, install);
+            if let Err(x) = &r {
+                log(&format!("更新没有成功：{x}"));
+            }
+            // 后台自动查不到不打扰，手动点的才报
+            set(&app, &|u| (u.busy, u.error) = (false, r.clone().err().filter(|_| manual || u.latest.is_some())));
+            app.updating.store(false, Relaxed);
+        });
+        if !ok {
+            set(self, &|u| u.busy = false);
+            self.updating.store(false, Relaxed);
+        }
+        ok
+    }
+
+    fn do_update(&self, manual: bool, install: bool) -> Res<()> {
+        let f = update::latest()?;
+        let new = update::newer(&f.version, VERSION);
+        self.update.lock().unwrap_or_else(|p| p.into_inner()).latest = new.then(|| f.version.clone());
+        if !new || !install || !self.managed {
+            return Ok(());
+        }
+        if f.version == update::bad(&self.dir) {
+            return if manual { Err(format!("{} 装过一次但起不来，等下一个版本", f.version)) } else { Ok(()) };
+        }
+        update::install_service(&f, &self.dir)?;
+        log(&format!("已换上 {}，正在重启", f.version));
+        // 等正在发的邮件发完，免得重启后重发一遍
+        for _ in 0..120 {
+            if !self.mailing.swap(true, Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let _db = self.db(); // 等手上的写入做完
+        service::relaunch()
+    }
+
     /// 每 2 秒一轮的杂事，不返回
     fn housekeep(self: &Arc<Self>) -> ! {
         let mut server: Option<web::Server> = None;
         let mut seen = None;
         let mut purged = Instant::now();
+        let born = Instant::now();
+        let mut confirmed = false;
+        // 启动几分钟后第一次查，之后每小时；带点随机，免得大家同时来
+        let mut check_at = born + Duration::from_secs(180 + random_index(600) as u64);
         loop {
+            if !confirmed && born.elapsed() > update::CONFIRM {
+                confirmed = true;
+                if self.managed {
+                    update::confirm(&self.dir);
+                }
+            }
+            if Instant::now() >= check_at {
+                check_at = Instant::now() + Duration::from_secs(3300 + random_index(600) as u64);
+                if self.db().auto_update() {
+                    self.check_update(false, true);
+                }
+            }
             let v = self.db().data_version();
             // 端口被占等原因没开成时，每轮重试
             let want = self.db().get::<web::Conf>("web").unwrap_or_default();
@@ -351,9 +437,14 @@ pub fn serve(dir: &Path) -> Res<()> {
     if !got {
         return Err("已经有一个在运行了".into());
     }
+    let managed = service::is_self();
+    if managed && update::on_start(dir) {
+        drop(lock);
+        service::relaunch();
+    }
     let db = Db::open(dir)?;
     db.set("daemon_version", &VERSION)?;
-    let app = Arc::new(App::load(db)?);
+    let app = Arc::new(App::load(db, dir, managed)?);
     log(&format!("LemonLifeMonitoring {VERSION} 已启动，数据目录 {}", dir.display()));
     let a = app.clone();
     if !spawn("housekeep", move || a.housekeep()) {
@@ -371,7 +462,7 @@ mod tests {
         c.execute_batch(crate::db::SCHEMA_FOR_TEST).unwrap();
         let db = Db(c);
         db.set("mail", &serde_json::json!({"host":"h","port":25,"security":"none","username":"a@b.cn","to":["c@d.cn"]})).unwrap();
-        App::load(db).unwrap()
+        App::load(db, Path::new(""), false).unwrap()
     }
 
     fn req(id: i64) -> Request {
@@ -401,7 +492,7 @@ mod tests {
         step(2, 3000, Some("坏"));
         assert_eq!(mails(&a), ["[异常] 甲"], "故障期间只发一封");
         // 模拟重启：故障状态接得上
-        let runs = App::load(Db(std::mem::replace(&mut a.db().0, rusqlite::Connection::open_in_memory().unwrap()))).unwrap();
+        let runs = App::load(Db(std::mem::replace(&mut a.db().0, rusqlite::Connection::open_in_memory().unwrap())), Path::new(""), false).unwrap();
         assert!(runs.runs()[0].incident.is_some() && runs.runs()[0].pinned == Some(2));
         runs.finish(id, 0, &req(2), 4000, 200, None, 5);
         assert_eq!(mails(&runs), ["[异常] 甲", "[恢复] 甲"]);

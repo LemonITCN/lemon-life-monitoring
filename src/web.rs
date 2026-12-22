@@ -264,7 +264,7 @@ fn mail_from(app: &App, v: &Value) -> Res<Mail> {
     Ok(m)
 }
 
-fn call(app: &App, method: &str, p: &Value) -> Res<Value> {
+fn call(app: &Arc<App>, method: &str, p: &Value) -> Res<Value> {
     match method {
         "state" => state(app),
         "history" => history(app, arg(&p["id"])?, arg(&p["hours"])?),
@@ -296,6 +296,12 @@ fn call(app: &App, method: &str, p: &Value) -> Res<Value> {
             let rejected = mail::send(&m, "测试邮件", "收到这封邮件，说明 LemonLifeMonitoring 的邮件通知已经配好。\n")?;
             Ok(json!({"rejected": rejected}))
         }
+        "settings.update" => {
+            app.db().set("auto_update", &arg::<bool>(&p["auto"])?)?;
+            Ok(json!({}))
+        }
+        "update.check" => Ok(json!({"started": app.check_update(true, false)})),
+        "update.install" => Ok(json!({"started": app.check_update(true, true)})),
         "settings.save" => {
             let days: i64 = arg(&p["retention"])?;
             if !(0..=36500).contains(&days) {
@@ -344,6 +350,7 @@ fn state(app: &App) -> Res<Value> {
     Ok(json!({
         "version": VERSION, "now": now, "monitors": list, "retention": db.retention(), "dbSize": size,
         "mailReady": db.mail().ready(), "mailError": db.get::<Option<String>>("mail_error").flatten(),
+        "update": app.update_state(), "autoUpdate": db.auto_update(), "canUpdate": app.managed(),
     }))
 }
 

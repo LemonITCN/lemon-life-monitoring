@@ -7,6 +7,7 @@ description = "极小的服务健康检查程序：交互菜单 + Web 端 + 邮�
 publish = false
 
 [dependencies]
+flate2 = "1"
 ring = "0.17"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

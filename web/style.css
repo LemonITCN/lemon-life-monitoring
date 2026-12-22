@@ -155,7 +155,7 @@ select { appearance: none; padding-right: 30px; background: linear-gradient(45de
 .info:hover { color: var(--text); }
 .pop { position: fixed; z-index: 30; max-width: 270px; padding: 10px 13px; border-radius: 11px; background: #262b24; border: 1px solid var(--line2); font-size: 12.5px; color: var(--text); box-shadow: 0 10px 34px #000a; }
 .set { display: flex; align-items: center; gap: 12px; } .set .sp { flex: 1; } .set select { width: 150px; }
-.set + .set { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.set + .set, #ver > .set { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
 
 /* 抽屉与对话框 */
 .shade { position: fixed; inset: 0; z-index: 10; background: #000a; animation: fade .18s; }

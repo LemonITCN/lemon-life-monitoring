@@ -48,6 +48,28 @@ pub fn base64(data: &[u8]) -> String {
     s
 }
 
+/// 解码 Base64，跳过不认识的字符
+pub fn unbase64(s: &str) -> Vec<u8> {
+    let (mut out, mut acc, mut bits) = (vec![], 0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// 开线程。栈开小一点，常驻内存只算真正用到的页
 pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(f).is_ok()

@@ -7,6 +7,7 @@ mod menu;
 mod model;
 mod net;
 mod service;
+mod update;
 mod util;
 mod web;
 
@@ -26,6 +27,7 @@ fn main() {
         Some("serve") => app::serve(&util::data_dir()),
         Some("install-service") => service::install().map(|_| println!("服务已装好并启动。")),
         Some("uninstall-service") => service::uninstall().map(|_| println!("已卸载服务。")),
+        Some("relaunch") => service::wait_and_start(&util::data_dir()),
         Some("version" | "--version" | "-V") => {
             println!("{}", util::VERSION);
             Ok(())

@@ -50,6 +50,38 @@ pub fn installed() -> bool {
     }
 }
 
+/// 自己是不是由系统服务管理的那份程序：是才能换掉自己再重启
+pub fn is_self() -> bool {
+    let own = std::env::current_exe().and_then(|p| p.canonicalize());
+    own.is_ok_and(|p| program().canonicalize().is_ok_and(|q| p == q)) && is_admin() && installed()
+}
+
+/// 退出，由系统重新拉起（这时程序已经换过）。systemd 与 launchd 会自己拉起；计划任务不会马上拉，留一个进程去叫它
+pub fn relaunch() -> ! {
+    if cfg!(windows) {
+        let _ = Command::new(program()).arg("relaunch").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    std::process::exit(1)
+}
+
+/// `relaunch` 命令：等旧进程退出，再叫计划任务运行，直到服务起来
+pub fn wait_and_start(dir: &Path) -> Res<()> {
+    let mut up = 0;
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_secs(2));
+        if !crate::app::is_running(dir) {
+            up = 0;
+            let _ = start();
+            continue;
+        }
+        up += 1;
+        if up == 5 {
+            return Ok(());
+        }
+    }
+    Err("服务没有起来".into())
+}
+
 fn need_admin() -> Res<()> {
     if let Some(x) = unsupported() {
         return Err(x.into());

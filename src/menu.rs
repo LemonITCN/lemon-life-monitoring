@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::db::{Db, e};
 use crate::util::{Res, VERSION, data_dir, data_dir_overridden, is_admin, lan_ip};
-use crate::{app, service, web};
+use crate::{app, service, update, web};
 
 fn read_line(prompt: &str) -> Option<String> {
     print!("{prompt}");
@@ -114,6 +114,7 @@ pub fn run() -> Res<()> {
         let on = monitors.iter().filter(|m| m.enabled).count();
         let down: i64 = db.0.query_row("SELECT count(DISTINCT m) FROM incidents WHERE end IS NULL", [], |r| r.get(0)).map_err(e)?;
         let old = db.get::<String>("daemon_version").filter(|v| running && installed && v != VERSION);
+        let current = old.clone().unwrap_or_else(|| VERSION.into());
 
         println!("\nLemonLifeMonitoring {VERSION}");
         println!(
@@ -133,7 +134,8 @@ pub fn run() -> Res<()> {
             println!("  Web 端没能打开：{x}");
         }
 
-        let update = old.map(|_| format!("把服务换成这个版本（{VERSION}）"));
+        // 服务会自己更新，常比手上这份程序新，那时不提换回去
+        let update = old.filter(|v| !update::newer(v, VERSION)).map(|_| format!("把服务换成这个版本（{VERSION}）"));
         let mut items: Vec<(&'static str, &str)> = vec![];
         if !installed && !running {
             match service::unsupported() {
@@ -153,6 +155,7 @@ pub fn run() -> Res<()> {
             items.push(("web-on", "开启 Web 端（浏览器管理，需设登录密码）"));
         }
         items.push(("status", "查看监控状态"));
+        items.push(("update", "检查更新"));
         if installed {
             if running {
                 items.push(("restart", "重启服务"));
@@ -181,6 +184,14 @@ pub fn run() -> Res<()> {
                 web::disable(&db).map(|_| "已关闭 Web 端".into())
             }
             "web-on" => enable_web(&db, web.port, running),
+            "update" => match check_update(&dir, &current, installed) {
+                Ok(true) => {
+                    println!("已更新，重新运行程序即可。");
+                    return Ok(());
+                }
+                Ok(false) => continue,
+                Err(x) => Err(x),
+            },
             _ => show_status(&db),
         };
         match r {
@@ -193,6 +204,25 @@ pub fn run() -> Res<()> {
             return Ok(());
         }
     }
+}
+
+/// 返回是否换了程序
+fn check_update(dir: &Path, current: &str, installed: bool) -> Res<bool> {
+    let f = update::latest()?;
+    if !update::newer(&f.version, current) {
+        println!("已是最新版本 {current}。");
+        return Ok(false);
+    }
+    if !confirm(&format!("更新到 {}？", f.version)) {
+        return Ok(false);
+    }
+    println!("正在下载…");
+    if !installed {
+        return update::install_self(&f).map(|_| true);
+    }
+    update::install_service(&f, dir)?;
+    service::restart()?;
+    if wait_running(dir) { Ok(true) } else { Err("服务没有正常运行".into()) }
 }
 
 fn enable_web(db: &Db, last: u16, running: bool) -> Res<String> {

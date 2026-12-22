@@ -254,9 +254,90 @@ pub fn status(r: &Request, timeout: Duration) -> Res<u16> {
     }
 }
 
+/// 下载一个文件到内存，跟随跳转。只走 HTTPS（本机地址除外），超过 max 字节就放弃
+pub fn get(url: &str, timeout: Duration, max: usize) -> Res<Vec<u8>> {
+    let end = Instant::now() + timeout;
+    let mut url = url.to_string();
+    for _ in 0..6 {
+        let u = Url::parse(&url)?;
+        if !u.https && u.host != "127.0.0.1" {
+            return Err("下载地址不是 HTTPS".into());
+        }
+        let tcp = connect(&u.host, u.port, end)?;
+        let mut s: Box<dyn Stream> = if u.https { Box::new(tls(tcp, &u.host)?) } else { Box::new(tcp) };
+        let q = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LemonLifeMonitoring/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.path, u.authority);
+        s.write_all(q.as_bytes()).and_then(|_| s.flush()).map_err(|e| describe(&e))?;
+        let mut rd = BufReader::with_capacity(16 * 1024, s);
+        let (code, heads) = head(&mut rd)?;
+        let h = |k: &str| heads.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|x| x.1.as_str());
+        match code {
+            200 => return body(&mut rd, h("content-length"), h("transfer-encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")), max),
+            301 | 302 | 303 | 307 | 308 => {
+                let to = h("location").ok_or("跳转没有目标地址")?;
+                url = if to.starts_with('/') { format!("{}://{}{to}", if u.https { "https" } else { "http" }, u.authority) } else { to.into() };
+            }
+            _ => return Err(format!("服务器返回 {code}")),
+        }
+    }
+    Err("跳转次数太多".into())
+}
+
+fn head(rd: &mut impl BufRead) -> Res<(u16, Vec<(String, String)>)> {
+    let mut lim = rd.take(64 * 1024);
+    let mut text = vec![];
+    while !text.ends_with(b"\r\n\r\n") {
+        if lim.read_until(b'\n', &mut text).map_err(|e| describe(&e))? == 0 {
+            return Err("对方回复的不是 HTTP".into());
+        }
+    }
+    let text = String::from_utf8_lossy(&text);
+    let mut lines = text.lines();
+    let code = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|c| c.parse().ok()).ok_or("对方回复的不是 HTTP")?;
+    Ok((code, lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect()))
+}
+
+fn body(rd: &mut impl BufRead, len: Option<&str>, chunked: bool, max: usize) -> Res<Vec<u8>> {
+    let (big, cut) = (|| "文件太大".to_string(), || "下载中断".to_string());
+    let mut out = vec![];
+    let mut take = |rd: &mut dyn BufRead, n: usize| {
+        if out.len() + n > max {
+            return Err(big());
+        }
+        let got = rd.take(n as u64).read_to_end(&mut out).map_err(|e| describe(&e))?;
+        if got == n { Ok(()) } else { Err(cut()) }
+    };
+    if chunked {
+        loop {
+            let mut line = String::new();
+            rd.take(1024).read_line(&mut line).map_err(|e| describe(&e))?;
+            let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).map_err(|_| cut())?;
+            if n == 0 {
+                return Ok(out);
+            }
+            take(rd, n)?;
+            rd.take(2).read_exact(&mut [0; 2]).map_err(|e| describe(&e))?;
+        }
+    }
+    let n = len.and_then(|l| l.parse().ok()).ok_or("服务器没有给出文件大小")?;
+    take(rd, n)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_body() {
+        let c = b"5\r\nhello\r\n3;x=1\r\n me\r\n0\r\n\r\n";
+        assert_eq!(body(&mut &c[..], None, true, 100).unwrap(), b"hello me");
+        assert!(body(&mut &c[..], None, true, 6).is_err(), "超过上限");
+        assert!(body(&mut &c[..9], None, true, 100).is_err(), "断在半路");
+        assert_eq!(body(&mut &b"abc"[..], Some("3"), false, 3).unwrap(), b"abc");
+        assert!(body(&mut &b"abc"[..], Some("4"), false, 9).is_err());
+        let (code, h) = head(&mut &b"HTTP/1.1 302 Found\r\nLocation: https://x/a:b\r\n\r\nzz"[..]).unwrap();
+        assert!(code == 302 && h[0].1 == "https://x/a:b");
+    }
 
     #[test]
     fn url() {
