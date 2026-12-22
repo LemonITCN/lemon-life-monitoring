@@ -33,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - run: node --check web/app.js
       - run: cargo test --locked
       - run: cargo clippy --locked -- -D warnings
 

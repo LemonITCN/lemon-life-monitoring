@@ -111,6 +111,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && !t
 /** 数据变了：正在填表的页面不重画 */
 function live() {
   const [p] = route();
+  if (!$('main')) return draw();
   if (p === 'settings') drawVersion();
   if (p === 'mail' || p === 'settings') return drawNav();
   draw();
@@ -393,7 +394,7 @@ function settingsPage() {
   return [h('div.top', null, h('h1', null, '设置')), h('div.card', null,
     h('div.set', null, '历史保留时长', h('div.sp'), sel),
     h('div.set', null, '历史占用空间', h('div.sp'), h('span.num', null, size(state.dbSize))),
-    h('div', { id: 'ver' }, versionRows())))];
+    h('div', { id: 'ver' }, versionRows()))];
 }
 function drawVersion() { $('#ver')?.replaceChildren(...versionRows()); }
 function versionRows() {
