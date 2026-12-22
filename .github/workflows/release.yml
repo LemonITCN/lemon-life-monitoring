@@ -74,20 +74,15 @@ jobs:
         with: { name: "${{ matrix.name }}", path: dist/ }
 
   macos:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: aarch64-apple-darwin, name: macos-arm64 }
-          - { target: x86_64-apple-darwin, name: macos-x86_64 }
+    # 两个架构在一台 Intel 机器上一起编：arm64 的机器常排不到，等满 15 分钟任务就被 GitHub 取消
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: 签名
         if: env.SIGN == 'true'
         env:
@@ -95,7 +90,6 @@ jobs:
           PASS: ${{ secrets.CODESIGN_PASSWORD }}
         run: |
           [ -n "$P12" ] || { echo "::error::缺少签名证书 CODESIGN_P12"; exit 1; }
-          B=target/${{ matrix.target }}/release/lemon-life-monitoring
           SHA="$(cat signing/cert-sha1.txt)"
           KC="$RUNNER_TEMP/sign.keychain-db"; KP="$(uuidgen)"
           echo "$P12" | base64 --decode > "$RUNNER_TEMP/c.p12"
@@ -105,22 +99,26 @@ jobs:
           rm -f "$RUNNER_TEMP/c.p12"
           security set-key-partition-list -S apple-tool:,apple: -k "$KP" "$KC" >/dev/null
           security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          codesign --force --sign "$SHA" --identifier cn.lemonit.life-monitoring --options runtime --timestamp=none "$B"
-          codesign --verify --strict "$B"
-          # 从成品里取出证书核对指纹
-          (cd "$RUNNER_TEMP" && codesign -d --extract-certificates "$GITHUB_WORKSPACE/$B")
-          GOT="$(openssl x509 -inform DER -in "$RUNNER_TEMP/codesign0" -noout -fingerprint -sha1 | sed 's/.*=//;s/://g')"
-          [ "$GOT" = "$SHA" ] || { echo "::error::签名证书指纹不符：$GOT"; exit 1; }
+          for A in aarch64 x86_64; do
+            B=target/$A-apple-darwin/release/lemon-life-monitoring
+            codesign --force --sign "$SHA" --identifier cn.lemonit.life-monitoring --options runtime --timestamp=none "$B"
+            codesign --verify --strict "$B"
+            # 从成品里取出证书核对指纹
+            (cd "$RUNNER_TEMP" && codesign -d --extract-certificates "$GITHUB_WORKSPACE/$B")
+            GOT="$(openssl x509 -inform DER -in "$RUNNER_TEMP/codesign0" -noout -fingerprint -sha1 | sed 's/.*=//;s/://g')"
+            [ "$GOT" = "$SHA" ] || { echo "::error::签名证书指纹不符：$GOT"; exit 1; }
+          done
       - name: 检查与打包
         run: |
-          B=target/${{ matrix.target }}/release/lemon-life-monitoring
-          [ "$(uname -m)" != arm64 ] || [ "${{ matrix.name }}" != macos-arm64 ] || [ "$("$B" version)" = "$LIFE_BUILD_VERSION" ]
-          mkdir dist && COPYFILE_DISABLE=1 tar -C "$(dirname "$B")" -czf "dist/lemon-life-monitoring-$LIFE_BUILD_VERSION-${{ matrix.name }}.tar.gz" lemon-life-monitoring
+          [ "$(target/x86_64-apple-darwin/release/lemon-life-monitoring version)" = "$LIFE_BUILD_VERSION" ]
+          mkdir dist
+          for A in aarch64:arm64 x86_64:x86_64; do
+            COPYFILE_DISABLE=1 tar -C "target/${A%:*}-apple-darwin/release" -czf "dist/lemon-life-monitoring-$LIFE_BUILD_VERSION-macos-${A#*:}.tar.gz" lemon-life-monitoring
+          done
       - name: 实装检查
-        if: matrix.name == 'macos-arm64'
-        run: scripts/smoke.sh target/${{ matrix.target }}/release/lemon-life-monitoring
+        run: scripts/smoke.sh target/x86_64-apple-darwin/release/lemon-life-monitoring
       - uses: actions/upload-artifact@v7
-        with: { name: "${{ matrix.name }}", path: dist/ }
+        with: { name: macos, path: dist/ }
 
   windows:
     runs-on: windows-latest
