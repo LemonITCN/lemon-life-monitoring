@@ -67,8 +67,10 @@ fn describe_tls(e: &rustls::Error) -> String {
             CertificateError::Expired | CertificateError::ExpiredContext { .. } => "证书已过期".into(),
             CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => "证书还没到生效时间".into(),
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => "证书和域名对不上".into(),
-            CertificateError::UnknownIssuer => "证书不是受信任的机构签发的".into(),
-            _ => format!("证书无效：{c:?}"),
+            // 自签证书会落到 Other（CaUsedAsEndEntity）
+            CertificateError::UnknownIssuer | CertificateError::Other(_) => "证书不受信任（自签或不是受信任的机构签发的）".into(),
+            CertificateError::Revoked => "证书已被吊销".into(),
+            _ => "证书无效".into(),
         },
         _ => format!("TLS 握手失败：{e}"),
     }

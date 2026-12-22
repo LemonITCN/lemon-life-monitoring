@@ -15,8 +15,9 @@ printf '1\n\nsmoke-123\nsmoke-123\n\n0\n' | $S "$BIN"
 post login '{"password":"smoke-123"}' | grep '"ok":true'
 post call '{"method":"monitor.save","params":{"monitor":{"id":0,"name":"smoke","enabled":true,"interval":5,"timeout":10,"threshold":2,"requests":[{"method":"GET","url":"https://github.com/","expect":"200"}]}}}'
 sleep 6
-post call '{"method":"state"}' | tee /dev/stderr | grep -q '"status":"up"'
-echo
+STATE="$(post call '{"method":"state"}')"
+echo "$STATE"
+grep -q '"status":"up"' <<<"$STATE"
 $S "$BIN" install-service   # 覆盖更新
 sleep 3
 post call '{"method":"state"}' | grep -q smoke
